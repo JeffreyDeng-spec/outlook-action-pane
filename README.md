@@ -2,6 +2,8 @@
 
 Find what an Outlook message asks the recipient to do. The project builds on event-driven sorting for two personal Outlook mailboxes. The Windows worker listens for Inbox and Junk changes, reads Graph deltas and stores per-mailbox decisions in SQLite. A Mac pane can connect over an authenticated HTTPS bridge.
 
+The Windows worker sends completed classifications to Inbox or Junk. Inbox is the default for bulk notices, ambiguous messages and messages screened locally for sensitive content. Junk requires a high-confidence spam or phishing classification. Failed requests remain in the existing retry or move-verification flow.
+
 ## Run the offline checks
 
 Use Python 3.11 or newer on Windows. Run the commands at the repository root. The suite uses synthetic mailbox identities and temporary state directories.

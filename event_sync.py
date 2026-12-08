@@ -111,7 +111,7 @@ def complete(db, ident, *, record=None, message=None, row=None):
 
 
 def process_queue(db, token, key, floor, *, read=request_json, classifier=None,
-                  mover=apply_moves, review=None, publish=None, record=None, restored=None):
+                  mover=apply_moves, review=None, publish=None, record=None, restored=None, filing=None):
     folders = {read(f"{GRAPH}/me/mailFolders/{folder}?%24select=id", "Microsoft Graph", token=token)["id"]: name
                for folder, name in FOLDERS.items()}
     receipts = {}
@@ -172,14 +172,18 @@ def process_queue(db, token, key, floor, *, read=request_json, classifier=None,
         emails.append({**email, "source": source})
     options = {"classifier": classifier} if classifier else {}
     rows, _, failure = preview_rows(db, emails, key, "jev-latest", review=review, **options)
-    checked = list(receipts.values()) + [row for row in rows if row["target"] != "pending"]
+    classified = {row["id"]: row for row in rows if row["target"] != "pending"}
+    checked = list(receipts.values()) + [filing(row) if filing else row for row in classified.values()]
     counts = mover(db, checked, token) if checked else Counter()
     if publish and checked:
         publish(checked)
     by_id = {mail["id"]: mail for mail in emails} if record else {}
     for row in checked:
         if not row.get("retry_move"):
-            complete(db, row["id"], record=record, message=by_id.get(row["id"]), row=row)
+            ident = row["id"]
+            classification = classified.get(ident, row)
+            action_row = {**classification, "source": row["source"]}
+            complete(db, ident, record=record, message=by_id.get(ident), row=action_row)
     return checked, counts, failure
 
 

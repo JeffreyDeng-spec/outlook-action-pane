@@ -8,7 +8,7 @@ from unittest import TestCase
 
 from event_sync import event_tables
 from mail_accounts import GRAPH_KEYCHAINS, account_state
-from outlook_triage import GRAPH, IMMUTABLE_ID, PreviewError, decision_key
+from outlook_triage import GRAPH, IMMUTABLE_ID, PreviewError, decision_key, route
 from test_windows_worker import FakeGraph
 from windows_migration import import_backups
 from windows_production_worker import ProductionAdapter, ProductionWorker
@@ -54,29 +54,36 @@ class ProductionWorkerTests(TestCase):
             directory.mkdir(parents=True)
             new_database(directory / "decisions.sqlite3")
 
-    def worker(self):
+    def worker(self, classifier=None):
         return ProductionWorker(
             self.root, {A: fake_backend(A, self.first, self.gate), B: fake_backend(B, self.second, self.gate)},
-            "dummy", self.gate, classifier=self.first.classify,
+            "dummy", self.gate, classifier=classifier or self.first.classify,
         )
 
     def test_bidirectional_moves_and_reconnect_preserve_account_identity(self):
-        self.first.add("same", "inbox", False, "A promo")
+        self.first.add("same", "inbox", False, "A phishing")
         self.second.add("same", "junkemail", True, "B personal")
-        worker = self.worker()
+
+        def classify(email, key, model):
+            result = self.first.classify(email, key, model)
+            if not email["good"]:
+                result["scores"] = [("junk", .97, .90)]
+            return result
+
+        worker = self.worker(classify)
         for account in (A, B):
             self.assertTrue(worker.scan(account))
-        reopened = self.worker()
+        reopened = self.worker(classify)
         for account in (A, B):
             self.assertTrue(reopened.scan(account))
         self.assertEqual(self.first.posts, [("same", "junkemail")])
         self.assertEqual(self.second.posts, [("same", "inbox")])
         self.assertEqual(self.first.classify_count, 2)
-        self.assertEqual(reopened.preview(A)["messages"][0]["subject"], "A promo")
+        self.assertEqual(reopened.preview(A)["messages"][0]["subject"], "A phishing")
         self.assertEqual(reopened.preview(B)["messages"][0]["subject"], "B personal")
 
     def test_sensitive_mail_bypasses_migrated_cache_and_provider(self):
-        self.first.add("private", "inbox", False, "Your verification code")
+        self.first.add("private", "junkemail", False, "Your verification code")
         email = self.first.messages["private"]
         with closing(sqlite3.connect(account_state(self.root, A) / "decisions.sqlite3")) as db:
             with db:
@@ -86,9 +93,69 @@ class ProductionWorkerTests(TestCase):
                 ))
         worker = self.worker()
         worker.scan(A)
-        self.assertEqual(self.first.posts, [])
+        self.assertEqual(self.first.posts, [("private", "inbox")])
         self.assertEqual(self.first.classify_count, 0)
-        self.assertIn("待复核", worker.preview(A)["messages"][0]["reason"])
+        result = worker.preview(A)["messages"][0]
+        self.assertEqual((result["source"], result["target"]), ("Inbox", "Inbox"))
+
+    def test_ordinary_group_mail_and_uncertain_mail_default_to_inbox(self):
+        subjects = {
+            "school": ("inbox", "Campus work-study bulletin", ("legitimate", .83, .83)),
+            "jobs": ("junkemail", "Engineering job subscription", ("marketing", .99, .99)),
+            "uncertain": ("junkemail", "Monthly department notice", ("junk", .96, .99)),
+            "low-confidence": ("inbox", "Quarterly department notice", ("junk", .99, .89)),
+        }
+        for ident, (folder, subject, _) in subjects.items():
+            self.first.add(ident, folder, False, subject)
+            self.first.messages[ident]["uniqueBody"] = {"contentType": "text", "content": "dummy"}
+
+        def classify(email, key, model):
+            nature = subjects[email["id"]][2]
+            scores = [nature, ("none", .99, .99), ("other", .99, .99)]
+            signals = {"bulk_content": .95, "recipient_specific": .19}
+            target, reason = route(scores, signals)
+            return {"target": target, "reason": reason, "scores": scores, "signals": signals}
+
+        worker = self.worker(classify)
+        self.assertTrue(worker.scan(A))
+        self.assertTrue(self.worker(classify).scan(A))
+        self.assertCountEqual(self.first.posts, [("jobs", "inbox"), ("uncertain", "inbox")])
+        self.assertEqual(
+            {row["subject"]: (row["source"], row["target"]) for row in worker.preview(A)["messages"]},
+            {subject: ("Inbox", "Inbox") for _, subject, _ in subjects.values()},
+        )
+
+    def test_restored_uncertain_mail_can_show_reply_without_creating_draft(self):
+        subject = "Please reply to confirm receipt"
+        self.first.add("reply", "junkemail", True, subject)
+        self.first.messages["reply"]["uniqueBody"] = {"contentType": "text", "content": "dummy"}
+
+        def classify(email, key, model):
+            scores = [("legitimate", .99, .99), ("required", .99, .99), ("other", .99, .99)]
+            signals = {"bulk_content": .55, "recipient_specific": .45}
+            target, reason = route(scores, signals)
+            return {"target": target, "reason": reason, "scores": scores, "signals": signals}
+
+        worker = self.worker(classify)
+        self.assertTrue(worker.scan(A))
+        self.assertEqual(self.first.posts, [("reply", "inbox")])
+        self.assertEqual(
+            [(row["kind"], row["draft_url"]) for row in worker.actions(A)["items"]],
+            [("reply", "")],
+        )
+
+    def test_provider_failure_leaves_junk_queued_without_moving_it(self):
+        self.first.add("unclassified", "junkemail", False, "Department notice")
+
+        def unavailable(email, key, model):
+            raise PreviewError("synthetic classifier unavailable")
+
+        worker = self.worker(unavailable)
+        with self.assertRaises(PreviewError):
+            worker.scan(A)
+        self.assertEqual(self.first.posts, [])
+        with closing(sqlite3.connect(worker.directory(A) / "decisions.sqlite3")) as db:
+            self.assertEqual(db.execute("SELECT id FROM event_queue").fetchall(), [("unclassified",)])
 
     def test_move_gate_blocks_graph_posts_even_during_scan(self):
         self.first.add("test", "inbox", False, "sale")
