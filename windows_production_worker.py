@@ -19,6 +19,7 @@ from outlook_triage import (
     PreviewError,
     apply_moves,
     classify,
+    is_confident_junk,
     preview_cells,
     run_lock,
     write_native_preview,
@@ -32,6 +33,14 @@ MESSAGE_FIELDS = set(("id,receivedDateTime,parentFolderId," + CLASSIFICATION_FIE
 CHECK_FIELDS = {"id", "parentFolderId", "changeKey"}
 RECEIPT_FIELDS = {"id", "parentFolderId"}
 
+
+def filing_row(row):
+    target = row["target"]
+    scores = row.get("scores")
+    if target == "Inbox" or (target == "Junk" and scores and is_confident_junk(scores[0])):
+        return dict(row)
+    reason = "本机检查 · 默认放入 Inbox" if row.get("model") == "local-no-provider" else "默认放入 Inbox"
+    return {**row, "target": "Inbox", "reason": reason}
 
 
 def request_path(url):
@@ -244,7 +253,8 @@ class ProductionWorker(Worker):
 
                 _, counts, failure = process_queue(
                     db, token, self.key, floor, read=adapter.read, classifier=provider,
-                    mover=move, review=local_review, publish=lambda rows: self.publish(account, rows),
+                    mover=move, review=local_review, filing=filing_row,
+                    publish=lambda rows: self.publish(account, rows),
                     record=lambda db, msg, row: adapter.capture_action(db, msg, row, token),
                     restored=lambda db, ident: db.execute(
                         "INSERT OR IGNORE INTO action_backfill(message) VALUES (?)", (ident,)),

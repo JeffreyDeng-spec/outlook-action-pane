@@ -303,9 +303,13 @@ def noul(answers, question):
     return probability
 
 
+def is_confident_junk(nature):
+    return nature[0] == "junk" and clears(nature, "junk", .90)
+
+
 def mailbox_decision(nature, signals=None):
     label = nature[0]
-    if label == "junk" and clears(nature, "junk", .90):
+    if is_confident_junk(nature):
         return "Junk", "垃圾或钓鱼"
     if signals is None:
         # Older reports and callers contain only the original three scores.
